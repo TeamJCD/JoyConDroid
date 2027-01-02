@@ -296,7 +296,10 @@ public class InputReport {
         final BatteryData batteryData = state.getBatteryData();
         byte batteryByte = 0;
         // https://github.com/dekuNukem/Nintendo_Switch_Reverse_Engineering/blob/master/bluetooth_hid_notes.md#standard-input-report-format
-        batteryByte |= (byte) ((round(batteryData.getBatteryLevel() * 4) * 2) << 4);
+        // Clamp minimum level to 1 (critical = 0x20) so low phone battery (<12.5%)
+        // does not report empty (0x00) and cause the Switch to drop the controller.
+        int level = Math.max(1, Math.min(4, round(batteryData.getBatteryLevel() * 4)));
+        batteryByte |= (byte) ((level * 2) << 4);
         batteryByte |= (byte) (batteryData.isCharging() ? 0x10 : 0x00);
         buffer[1] |= batteryByte;
     }
