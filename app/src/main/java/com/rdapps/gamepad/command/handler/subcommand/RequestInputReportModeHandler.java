@@ -38,6 +38,7 @@ class RequestInputReportModeHandler implements SubCommandHandler {
                 joyController.startFullReportMode();
             }
         } else if (inputReportMode == SIMPLE_HID) {
+            state.setInputReportMode(SIMPLE_HID);
             joyController.stopFullReportMode();
             log(TAG, "SIMPLE HID Report Mode: " + outputReport.toString(), true);
         } else {
