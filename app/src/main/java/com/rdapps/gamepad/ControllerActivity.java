@@ -72,6 +72,7 @@ public class ControllerActivity extends AppCompatActivity {
     private BluetoothControllerService bluetoothControllerService;
 
     private boolean askingDiscoverable;
+    private boolean isBonding;
 
     private final ActivityResultLauncher<Intent> requestBtEnableResultLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),
@@ -238,9 +239,22 @@ public class ControllerActivity extends AppCompatActivity {
                 new Intent(getApplicationContext(), BluetoothControllerService.class);
         controllerIntent.putExtra(BluetoothControllerService.DEVICE_TYPE, controllerType);
         startService(controllerIntent);
-        bindService(controllerIntent, serviceConnection, BIND_AUTO_CREATE);
+        if (isBound && bluetoothControllerService != null) {
+            completeBind();
+        } else {
+            bindService(controllerIntent, serviceConnection, BIND_AUTO_CREATE);
+        }
     }
 
+    public void updateControllerDevice(JoyController device) {
+        runOnUiThread(() -> {
+            if (controllerFragment != null && device != null) {
+                controllerFragment.setDevice(device);
+                controllerFragment.registerAccelerometerListener();
+                controllerFragment.registerGyroscopeListener();
+            }
+        });
+    }
 
     private void completeBind() {
         bluetoothControllerService.setControllerActivity(this);
@@ -252,6 +266,10 @@ public class ControllerActivity extends AppCompatActivity {
 
 
     public void startHidDeviceDiscovery() {
+        if (isBonding) {
+            log(TAG, "Skipping discoverable request while bonding.");
+            return;
+        }
         try {
             if (bluetoothAdapter.getScanMode() != SCAN_MODE_CONNECTABLE_DISCOVERABLE
                     && !askingDiscoverable) {
@@ -266,18 +284,9 @@ public class ControllerActivity extends AppCompatActivity {
     }
 
     public void stopHidDeviceDiscovery() {
-        try {
-            if (bluetoothAdapter.getScanMode() == SCAN_MODE_CONNECTABLE_DISCOVERABLE
-                    && askingDiscoverable) {
-                startDiscoverable(1);
-                askingDiscoverable = false;
-            }
-        } catch (SecurityException ex) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                missingPermission(getApplicationContext(), Manifest.permission.BLUETOOTH_SCAN);
-                log(TAG, "Missing permission", ex);
-            }
-        }
+        // Avoid calling startDiscoverable(1), which re-triggers scanModeChanged loops
+        // and interrupts active pairing dialogs on Honor/Android 16.
+        askingDiscoverable = false;
     }
 
     private void startDiscoverable(int duration) {
@@ -341,14 +350,23 @@ public class ControllerActivity extends AppCompatActivity {
         @Override
         public void scanModeChanged(int mode) {
             askingDiscoverable = false;
-            if (mode != SCAN_MODE_CONNECTABLE_DISCOVERABLE && bluetoothControllerService != null
+            if (!isBonding
+                    && mode != SCAN_MODE_CONNECTABLE_DISCOVERABLE
+                    && bluetoothControllerService != null
                     && !bluetoothControllerService.isConnected()) {
                 startHidDeviceDiscovery();
             }
         }
 
         @Override
+        public void onBondStateChanged(BluetoothDevice device, int bondState) {
+            isBonding = bondState == BluetoothDevice.BOND_BONDING;
+            log(TAG, "Switch bond state changed: " + bondState + " isBonding=" + isBonding);
+        }
+
+        @Override
         public void onBonded(BluetoothDevice device) {
+            isBonding = false;
             if (bluetoothControllerService != null && !bluetoothControllerService.isConnected()) {
                 bluetoothControllerService.connect(device);
             }

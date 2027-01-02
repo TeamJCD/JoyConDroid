@@ -84,4 +84,6 @@
     <string name="device_name">Device Name</string>
     <string name="close">Close</string>
     <string name="missingPermission">Missing permission: %s</string>
+    <string name="notification_retry_connect">Retry</string>
+    <string name="notification_forget_switch">Forget</string>
 </resources>

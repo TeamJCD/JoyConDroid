@@ -79,11 +79,16 @@ public class BluetoothBroadcastReceiver extends BroadcastReceiver {
                                 .getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
                         device = deprecatedDevice;
                     }
-                    log(TAG, "Device: " + device);
-
-                    if (NINTENDO_SWITCH.equalsIgnoreCase(device.getName())
-                            && bondState == BluetoothDevice.BOND_BONDED) {
-                        listener.onBonded(device);
+                    if (device == null) {
+                        break;
+                    }
+                    String name = device.getName();
+                    log(TAG, "Device: " + device + " Name: " + name);
+                    if (NINTENDO_SWITCH.equalsIgnoreCase(name)) {
+                        listener.onBondStateChanged(device, bondState);
+                        if (bondState == BluetoothDevice.BOND_BONDED) {
+                            listener.onBonded(device);
+                        }
                     }
                 } catch (SecurityException ex) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -134,6 +139,10 @@ public class BluetoothBroadcastReceiver extends BroadcastReceiver {
             } catch (SecurityException ex) {
                 log(TAG, "Missing permission", ex);
             }
+        }
+
+        public void onBondStateChanged(BluetoothDevice device, int bondState) {
+            log(TAG, "Bond state changed: " + bondState);
         }
 
         public void onBonded(BluetoothDevice device) {
