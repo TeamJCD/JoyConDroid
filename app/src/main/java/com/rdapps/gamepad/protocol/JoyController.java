@@ -23,6 +23,7 @@ import com.rdapps.gamepad.led.LedState;
 import com.rdapps.gamepad.log.JoyConLog;
 import com.rdapps.gamepad.memory.ControllerMemory;
 import com.rdapps.gamepad.report.InputReport;
+import com.rdapps.gamepad.report.InputReportMode;
 import com.rdapps.gamepad.report.OutputReport;
 import com.rdapps.gamepad.sensor.AccelerometerEvent;
 import com.rdapps.gamepad.sensor.GyroscopeEvent;
@@ -95,6 +96,8 @@ public class JoyController extends AbstractDevice {
     private JoyControllerListener listener;
 
     private final AtomicBoolean isInFullMode;
+    private final Object handshakeLock = new Object();
+    private ScheduledFuture<?> handshakeFuture;
 
     /*
      * Bluetooth link-mode gating: a report landing inside BTM's Sniff Mode /
@@ -146,6 +149,7 @@ public class JoyController extends AbstractDevice {
 
     public void setButton(ButtonEnum button, int value) {
         this.buttonState.setButton(button, value);
+        notifySimpleHidIfNeeded();
     }
 
     public int getButton(ButtonEnum button) {
@@ -154,6 +158,20 @@ public class JoyController extends AbstractDevice {
 
     public void setAxis(AxisEnum axis, int value) {
         this.buttonState.setAxis(axis, value);
+        notifySimpleHidIfNeeded();
+    }
+
+    private void notifySimpleHidIfNeeded() {
+        if (isConnected()
+                && state.getInputReportMode() == InputReportMode.SIMPLE_HID
+                && inputHandler != null
+                && !executorService.isShutdown()) {
+            try {
+                executorService.execute(inputHandler::sendSimpleHidReport);
+            } catch (RejectedExecutionException e) {
+                JoyConLog.log(TAG, "Simple HID report rejected", e);
+            }
+        }
     }
 
     public int getAxis(AxisEnum axis) {
@@ -166,23 +184,60 @@ public class JoyController extends AbstractDevice {
 
     @Override
     public void setRemoteDevice(BluetoothDevice pluggedDevice) {
+        BluetoothDevice previousDevice = getRemoteDevice();
         super.setRemoteDevice(pluggedDevice);
-        // TODO Is handshake needed?
         if (Objects.nonNull(pluggedDevice)) {
-            log(TAG, "Handshake sent.");
+            synchronized (handshakeLock) {
+                boolean sameDevice = Objects.equals(previousDevice, pluggedDevice);
+                boolean handshakeActive = handshakeFuture != null && !handshakeFuture.isDone();
+                if (sameDevice && (handshakeActive || isInFullMode())) {
+                    log(TAG, "Skipping duplicate handshake for same device.");
+                    return;
+                }
+            }
+            log(TAG, "Handshake scheduled.");
             startHandShake();
         } else {
-            log(TAG, "Reconnect.");
+            log(TAG, "Device unplugged; resetting controller state.");
+            stopFullReportMode();
+            cancelHandshake();
+            state.setInputReportMode(InputReportMode.SIMPLE_HID);
+            lastLinkMode = null;
+            lastLinkModeChangeAtNanos = 0;
         }
+    }
+
+    private void cancelHandshake() {
+        synchronized (handshakeLock) {
+            if (handshakeFuture != null && !handshakeFuture.isDone()) {
+                handshakeFuture.cancel(true);
+            }
+            handshakeFuture = null;
+        }
+    }
+
+    public void restartHandshake() {
+        log(TAG, "Manual handshake restart requested.");
+        stopFullReportMode();
+        cancelHandshake();
+        state.setInputReportMode(InputReportMode.SIMPLE_HID);
+        lastLinkMode = null;
+        lastLinkModeChangeAtNanos = 0;
+        startHandShake();
     }
 
     private void startHandShake() {
         try {
-            if (!executorService.isShutdown()) {
-                executorService.schedule(
-                        inputHandler::sendHandShake,
-                        controllerConfig.getWaitBeforeHandshakeMs(),
-                        TimeUnit.MILLISECONDS);
+            synchronized (handshakeLock) {
+                if (handshakeFuture != null && !handshakeFuture.isDone()) {
+                    handshakeFuture.cancel(true);
+                }
+                if (!executorService.isShutdown()) {
+                    handshakeFuture = executorService.schedule(
+                            inputHandler::sendHandShake,
+                            controllerConfig.getWaitBeforeHandshakeMs(),
+                            TimeUnit.MILLISECONDS);
+                }
             }
         } catch (RejectedExecutionException e) {
             JoyConLog.log(TAG, "Executor Rejected", e);
@@ -297,6 +352,7 @@ public class JoyController extends AbstractDevice {
 
     @Override
     public void stop() {
+        cancelHandshake();
         stopFullReportMode();
     }
 

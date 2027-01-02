@@ -70,6 +70,8 @@ public class BluetoothControllerService extends Service implements BluetoothProf
     public static final String NINTENDO_SWITCH = "Nintendo Switch";
 
     private static final String INTENT_DISCONNECT = "INTENT_DISCONNECT";
+    private static final String INTENT_RETRY_CONNECT = "INTENT_RETRY_CONNECT";
+    private static final String INTENT_FORGET_SWITCH = "INTENT_FORGET_SWITCH";
 
 
     private static final int NOTIFICATION_ID = 1332;
@@ -83,6 +85,9 @@ public class BluetoothControllerService extends Service implements BluetoothProf
 
     private Handler mainHandler;
     private BroadcastReceiver batteryReceiver;
+    private Runnable pendingConnectRunnable;
+    private BluetoothDevice lastSwitchDevice;
+    private boolean autoReconnectAttempted;
 
     private final Object registerLock = new Object();
 
@@ -104,22 +109,28 @@ public class BluetoothControllerService extends Service implements BluetoothProf
     JoyController switchController;
 
 
+    private boolean isNintendoSwitch(BluetoothDevice device) {
+        if (device == null) {
+            return false;
+        }
+        try {
+            String name = device.getName();
+            return name != null && NINTENDO_SWITCH.equalsIgnoreCase(name);
+        } catch (SecurityException ex) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                missingPermission(getApplicationContext(),
+                        Manifest.permission.BLUETOOTH_CONNECT);
+                log(TAG, "Missing permission", ex);
+            }
+            return false;
+        }
+    }
+
     private Optional<BluetoothDevice> getConnectedNintendoSwitch() {
         return Optional.ofNullable(bluetoothAdapter)
                 .map(BluetoothAdapter::getBondedDevices)
                 .map(Set::stream)
-                .map(stream -> stream.filter(device -> {
-                    try {
-                        return NINTENDO_SWITCH.equalsIgnoreCase(device.getName());
-                    } catch (SecurityException ex) {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                            missingPermission(getApplicationContext(),
-                                    Manifest.permission.BLUETOOTH_CONNECT);
-                            log(TAG, "Missing permission", ex);
-                        }
-                        return false;
-                    }
-                }))
+                .map(stream -> stream.filter(this::isNintendoSwitch))
                 .flatMap(Stream::findFirst);
     }
 
@@ -314,11 +325,14 @@ public class BluetoothControllerService extends Service implements BluetoothProf
     }
 
     private Notification createNotification(ControllerType type) {
-        String channelId =
-                createNotificationChannel("joycon_droid", "JoyCon Droid");
-
         Intent closeIntent = new Intent(getApplicationContext(), BluetoothControllerService.class);
         closeIntent.setAction(INTENT_DISCONNECT);
+
+        Intent retryIntent = new Intent(getApplicationContext(), BluetoothControllerService.class);
+        retryIntent.setAction(INTENT_RETRY_CONNECT);
+
+        Intent forgetIntent = new Intent(getApplicationContext(), BluetoothControllerService.class);
+        forgetIntent.setAction(INTENT_FORGET_SWITCH);
 
         String contentTitle = getString(R.string.left_joycon);
         int smallIcon = R.drawable.ic_left_joycon_icon_notification;
@@ -336,6 +350,13 @@ public class BluetoothControllerService extends Service implements BluetoothProf
                 break;
         }
 
+        PendingIntent retryPi = PendingIntent.getService(
+                getApplicationContext(), 1, retryIntent, PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent forgetPi = PendingIntent.getService(
+                getApplicationContext(), 2, forgetIntent, PendingIntent.FLAG_IMMUTABLE);
+
+        String channelId =
+                createNotificationChannel("joycon_droid", "JoyCon Droid");
         Notification.Builder notificationBuilder = new Notification.Builder(this, channelId);
         return notificationBuilder.setOngoing(true)
                 .setSmallIcon(smallIcon)
@@ -344,6 +365,10 @@ public class BluetoothControllerService extends Service implements BluetoothProf
                 .setCategory(Notification.CATEGORY_SERVICE)
                 .setContentIntent(PendingIntent.getService(getApplicationContext(), 0, closeIntent,
                         PendingIntent.FLAG_IMMUTABLE))
+                .addAction(new Notification.Action.Builder(
+                        null, getString(R.string.notification_retry_connect), retryPi).build())
+                .addAction(new Notification.Action.Builder(
+                        null, getString(R.string.notification_forget_switch), forgetPi).build())
                 .build();
     }
 
@@ -377,7 +402,8 @@ public class BluetoothControllerService extends Service implements BluetoothProf
                 type = deprecatedType;
             }
 
-            if (intent.getAction() == INTENT_DISCONNECT) {
+            String action = intent.getAction();
+            if (INTENT_DISCONNECT.equals(action)) {
                 state = State.DESTROYING;
                 if (Objects.nonNull(controllerActivity)) {
                     controllerActivity.finish();
@@ -385,10 +411,32 @@ public class BluetoothControllerService extends Service implements BluetoothProf
                 stopSelf();
                 return START_NOT_STICKY;
             }
+            if (INTENT_RETRY_CONNECT.equals(action)) {
+                handleRetryConnect();
+                return START_STICKY;
+            }
+            if (INTENT_FORGET_SWITCH.equals(action)) {
+                handleForgetSwitch();
+                return START_STICKY;
+            }
         }
 
-        if (Objects.nonNull(switchController) && deviceConnected && type != null
-                && controllerType == type) {
+        if (Objects.nonNull(switchController)
+                && (type == null || controllerType == type)) {
+            if (Objects.nonNull(controllerActivity)) {
+                controllerActivity.updateControllerDevice(switchController);
+            }
+            if (!deviceConnected && appRegistered) {
+                BluetoothDevice target = getConnectedNintendoSwitch().orElse(lastSwitchDevice);
+                if (target != null) {
+                    connect(target);
+                } else {
+                    state = State.DISCOVERY;
+                    if (Objects.nonNull(controllerActivity)) {
+                        controllerActivity.startHidDeviceDiscovery();
+                    }
+                }
+            }
             return START_STICKY;
         }
 
@@ -403,17 +451,19 @@ public class BluetoothControllerService extends Service implements BluetoothProf
             switchController.stop();
         }
 
-        Optional<BluetoothDevice> nintendoSwitch = getConnectedNintendoSwitch();
-        nintendoSwitch.ifPresent(this::connect);
-
         synchronized (registerLock) {
             state = State.STARTING;
+            autoReconnectAttempted = false;
             Context context = getApplicationContext();
             switchController = JoyControllerBuilder.with(context)
                     .setLocalMacAddress(getBluetoothMacAddress())
                     .setType(controllerType)
                     .setListener(this)
                     .build();
+
+            if (Objects.nonNull(controllerActivity)) {
+                controllerActivity.updateControllerDevice(switchController);
+            }
 
             if (Objects.nonNull(bluetoothHidDevice)) {
                 if (!appRegistered) {
@@ -499,6 +549,7 @@ public class BluetoothControllerService extends Service implements BluetoothProf
     @Override
     public void onDestroy() {
         state = State.DESTROYING;
+        cancelPendingConnect();
 
         if (Objects.nonNull(batteryReceiver)) {
             unregisterReceiver(batteryReceiver);
@@ -534,33 +585,85 @@ public class BluetoothControllerService extends Service implements BluetoothProf
         return switchController;
     }
 
+    private void cancelPendingConnect() {
+        if (pendingConnectRunnable != null && mainHandler != null) {
+            mainHandler.removeCallbacks(pendingConnectRunnable);
+            pendingConnectRunnable = null;
+        }
+    }
+
+    private void handleRetryConnect() {
+        log(TAG, "Manual retry requested (deviceConnected=" + deviceConnected + ")");
+        if (deviceConnected && switchController != null) {
+            switchController.restartHandshake();
+            return;
+        }
+        BluetoothDevice target = getConnectedNintendoSwitch().orElse(lastSwitchDevice);
+        if (target != null && appRegistered) {
+            connect(target);
+        } else if (controllerActivity != null) {
+            controllerActivity.startHidDeviceDiscovery();
+        }
+    }
+
+    private void handleForgetSwitch() {
+        log(TAG, "Manual forget Switch requested");
+        cancelPendingConnect();
+        BluetoothDevice target = getConnectedNintendoSwitch().orElse(lastSwitchDevice);
+        if (target != null) {
+            unpairDevice(target);
+        }
+        lastSwitchDevice = null;
+        deviceConnected = false;
+        state = State.DISCOVERY;
+        if (switchController != null) {
+            switchController.setProxy(null);
+            switchController.setRemoteDevice(null);
+        }
+        if (controllerActivity != null) {
+            controllerActivity.startHidDeviceDiscovery();
+        }
+    }
+
     public void connect(BluetoothDevice device) {
-        if (Objects.nonNull(bluetoothHidDevice)) {
-            try {
-                if (device.getBondState() == BluetoothDevice.BOND_BONDED) {
-                    if (Objects.nonNull(controllerActivity)) {
-                        controllerActivity.stopHidDeviceDiscovery();
-                    }
-                    // Avoid racing the Switch's own inbound HID connect attempt.
-                    mainHandler.postDelayed(() -> connectHidDevice(device),
-                            RECONNECT_DELAY_MS);
-                } else {
-                    if (Objects.nonNull(controllerActivity)) {
-                        controllerActivity.startHidDeviceDiscovery();
-                    }
-                    device.createBond();
+        if (device == null) {
+            return;
+        }
+        lastSwitchDevice = device;
+        if (Objects.isNull(bluetoothHidDevice) || !appRegistered) {
+            log(TAG, "connect: HID app not registered yet; deferring");
+            return;
+        }
+        if (deviceConnected) {
+            log(TAG, "connect: already connected, skipping");
+            return;
+        }
+        try {
+            if (device.getBondState() == BluetoothDevice.BOND_BONDED) {
+                if (Objects.nonNull(controllerActivity)) {
+                    controllerActivity.stopHidDeviceDiscovery();
                 }
-            } catch (SecurityException ex) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    missingPermission(getApplicationContext(),
-                            Manifest.permission.BLUETOOTH_CONNECT);
-                    log(TAG, "Missing permission", ex);
+                cancelPendingConnect();
+                // Avoid racing the Switch's own inbound HID connect attempt.
+                pendingConnectRunnable = () -> connectHidDevice(device);
+                mainHandler.postDelayed(pendingConnectRunnable, RECONNECT_DELAY_MS);
+            } else {
+                if (Objects.nonNull(controllerActivity)) {
+                    controllerActivity.startHidDeviceDiscovery();
                 }
+                device.createBond();
+            }
+        } catch (SecurityException ex) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                missingPermission(getApplicationContext(),
+                        Manifest.permission.BLUETOOTH_CONNECT);
+                log(TAG, "Missing permission", ex);
             }
         }
     }
 
     private void connectHidDevice(BluetoothDevice device) {
+        pendingConnectRunnable = null;
         if (deviceConnected) {
             log(TAG, "connectHidDevice: already connected, skipping");
             return;
@@ -613,6 +716,7 @@ public class BluetoothControllerService extends Service implements BluetoothProf
 
     private class Callback extends BluetoothHidDevice.Callback {
         private void devicePlugged(BluetoothDevice pluggedDevice) {
+            lastSwitchDevice = pluggedDevice;
             switchController.setProxy(bluetoothHidDevice);
             switchController.setRemoteDevice(pluggedDevice);
             if (Objects.nonNull(controllerActivity)) {
@@ -629,20 +733,26 @@ public class BluetoothControllerService extends Service implements BluetoothProf
         }
 
         public void onAppStatusChanged(BluetoothDevice pluggedDevice, boolean registered) {
-            log(TAG, "onAppStatusChanged: device=" + pluggedDevice + " state=" + state);
+            log(TAG, "onAppStatusChanged: device=" + pluggedDevice
+                    + " registered=" + registered + " state=" + state);
             appRegistered = registered;
             if (registered) {
                 setBluetoothAdapterName(switchController.getBtName());
                 try {
-                    if (pluggedDevice == null
-                            || pluggedDevice.getBondState() == BluetoothDevice.BOND_NONE) {
+                    BluetoothDevice target = null;
+                    if (pluggedDevice != null
+                            && isNintendoSwitch(pluggedDevice)
+                            && pluggedDevice.getBondState() == BluetoothDevice.BOND_BONDED) {
+                        target = pluggedDevice;
+                    } else {
+                        target = getConnectedNintendoSwitch().orElse(null);
+                    }
+                    if (target != null) {
+                        connect(target);
+                    } else {
                         state = State.DISCOVERY;
                         if (controllerActivity != null) {
                             controllerActivity.startHidDeviceDiscovery();
-                        }
-                    } else {
-                        if (NINTENDO_SWITCH.equalsIgnoreCase(pluggedDevice.getName())) {
-                            connect(pluggedDevice);
                         }
                     }
                 } catch (SecurityException ex) {
@@ -661,30 +771,55 @@ public class BluetoothControllerService extends Service implements BluetoothProf
 
         public void onConnectionStateChanged(BluetoothDevice device, int state) {
             log(TAG, "onConnectionStateChanged: device=" + device + " state=" + state);
-            try {
-                if (!NINTENDO_SWITCH.equalsIgnoreCase(device.getName())) {
-                    return;
-                }
-            } catch (SecurityException ex) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    missingPermission(getApplicationContext(),
-                            Manifest.permission.BLUETOOTH_CONNECT);
-                    log(TAG, "Missing permission", ex);
-                }
+            if (!isNintendoSwitch(device) && !Objects.equals(device, lastSwitchDevice)) {
                 return;
             }
 
             if (BluetoothAdapter.STATE_CONNECTED == state) {
+                cancelPendingConnect();
+                autoReconnectAttempted = false;
                 deviceConnected = true;
                 BluetoothControllerService.this.state = State.CONNECTED;
                 devicePlugged(device);
                 mainHandler.post(() -> deviceConnected(getApplicationContext()));
             } else if (BluetoothAdapter.STATE_DISCONNECTED == state) {
+                final boolean wasConnected = deviceConnected;
+                cancelPendingConnect();
                 deviceConnected = false;
                 BluetoothControllerService.this.state = State.DISCONNECTED;
-                unpairDevice(device);
+                // Keep the Bluetooth bond intact so the phone can hot-reconnect
+                // without repeating the full pairing ritual.
                 deviceUnplugged(device);
                 mainHandler.post(() -> deviceDisconnected(getApplicationContext()));
+
+                // One-shot automatic reconnect after an unexpected drop (e.g. exiting
+                // Switch "Change Grip/Order") while still bonded and active.
+                if (wasConnected
+                        && !autoReconnectAttempted
+                        && appRegistered
+                        && device != null) {
+                    try {
+                        if (device.getBondState() == BluetoothDevice.BOND_BONDED) {
+                            autoReconnectAttempted = true;
+                            log(TAG, "Scheduling one-shot auto-reconnect after drop");
+                            connect(device);
+                        }
+                    } catch (SecurityException ex) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            missingPermission(getApplicationContext(),
+                                    Manifest.permission.BLUETOOTH_CONNECT);
+                            log(TAG, "Missing permission", ex);
+                        }
+                    }
+                }
+            }
+        }
+
+        private void ensureConnectedDevice(BluetoothDevice device) {
+            if (!switchController.isConnected()) {
+                lastSwitchDevice = device;
+                switchController.setProxy(bluetoothHidDevice);
+                switchController.setRemoteDevice(device);
             }
         }
 
@@ -699,40 +834,32 @@ public class BluetoothControllerService extends Service implements BluetoothProf
                             + id
                             + " bufferSize="
                             + bufferSize);
-            if (!switchController.isConnected()) {
-                switchController.setRemoteDevice(device);
-            }
+            ensureConnectedDevice(device);
             switchController.onGetReport(device, type, id, bufferSize);
         }
 
         public void onSetReport(BluetoothDevice device, byte type, byte id, byte[] data) {
             log(TAG, "onSetReport: device=" + switchController + " type=" + type + " id=" + id);
-            if (!switchController.isConnected()) {
-                switchController.setRemoteDevice(device);
-            }
+            ensureConnectedDevice(device);
             switchController.onSetReport(device, type, id, data);
         }
 
         public void onSetProtocol(BluetoothDevice device, byte protocol) {
             log(TAG, "onSetProtocol: device=" + switchController + " protocol=" + protocol);
-            if (!switchController.isConnected()) {
-                switchController.setRemoteDevice(device);
-            }
+            ensureConnectedDevice(device);
             switchController.onSetProtocol(device, protocol);
         }
 
         public void onInterruptData(BluetoothDevice device, byte reportId, byte[] data) {
-            if (!switchController.isConnected()) {
-                switchController.setRemoteDevice(device);
-            }
+            ensureConnectedDevice(device);
             switchController.onInterruptData(device, reportId, data);
         }
 
         public void onVirtualCableUnplug(BluetoothDevice device) {
             log(TAG, "onVirtualCableUnplug: device=" + device);
+            cancelPendingConnect();
             deviceConnected = false;
             BluetoothControllerService.this.state = State.DISCONNECTED;
-            //unpairDevice(device);
             deviceUnplugged(device);
             mainHandler.post(() -> deviceDisconnected(getApplicationContext()));
         }
@@ -755,7 +882,9 @@ public class BluetoothControllerService extends Service implements BluetoothProf
 
     @Override
     public void setPlayerLights(LedState led1, LedState led2, LedState led3, LedState led4) {
-        controllerActivity.setPlayerLights(led1, led2, led3, led4);
+        if (Objects.nonNull(controllerActivity)) {
+            controllerActivity.setPlayerLights(led1, led2, led3, led4);
+        }
     }
 
     @Override
