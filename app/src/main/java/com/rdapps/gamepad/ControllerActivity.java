@@ -23,11 +23,16 @@ import android.content.ServiceConnection;
 import android.content.res.Configuration;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.View;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.ImageButton;
+import android.widget.TextView;
 import android.widget.Toast;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
@@ -72,6 +77,16 @@ public class ControllerActivity extends AppCompatActivity {
     private BluetoothControllerService bluetoothControllerService;
 
     private boolean askingDiscoverable;
+    private boolean blackoutActive;
+    private float savedScreenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+    private View blackoutOverlay;
+    private TextView blackoutHint;
+    private final Handler blackoutHandler = new Handler(Looper.getMainLooper());
+    private final Runnable hideBlackoutHintRunnable = () -> {
+        if (blackoutHint != null) {
+            blackoutHint.setVisibility(View.GONE);
+        }
+    };
 
     private final ActivityResultLauncher<Intent> requestBtEnableResultLauncher =
             registerForActivityResult(new ActivityResultContracts.StartActivityForResult(),
@@ -147,7 +162,69 @@ public class ControllerActivity extends AppCompatActivity {
         transaction.replace(R.id.content_fragment, controllerFragment, CONTROLLER_FRAGMENT_TAG);
         transaction.commit();
 
+        setupBlackoutOverlay();
         askingDiscoverable = false;
+    }
+
+    private void setupBlackoutOverlay() {
+        ImageButton blackoutToggle = findViewById(R.id.btn_blackout_toggle);
+        blackoutOverlay = findViewById(R.id.blackout_overlay);
+        blackoutHint = findViewById(R.id.blackout_hint);
+        if (blackoutToggle != null) {
+            blackoutToggle.setOnClickListener(v -> enterBlackoutMode());
+        }
+        if (blackoutOverlay != null) {
+            blackoutOverlay.setOnClickListener(v -> showBlackoutHintBriefly());
+            blackoutOverlay.setOnLongClickListener(v -> {
+                exitBlackoutMode();
+                return true;
+            });
+        }
+    }
+
+    private void showBlackoutHintBriefly() {
+        if (!blackoutActive || blackoutHint == null) {
+            return;
+        }
+        blackoutHint.setVisibility(View.VISIBLE);
+        blackoutHandler.removeCallbacks(hideBlackoutHintRunnable);
+        blackoutHandler.postDelayed(hideBlackoutHintRunnable, 2000);
+    }
+
+    public void enterBlackoutMode() {
+        if (blackoutActive || blackoutOverlay == null) {
+            return;
+        }
+        blackoutActive = true;
+        Window window = getWindow();
+        WindowManager.LayoutParams lp = window.getAttributes();
+        savedScreenBrightness = lp.screenBrightness;
+        lp.screenBrightness = 0.01f;
+        window.setAttributes(lp);
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (blackoutHint != null) {
+            blackoutHint.setVisibility(View.GONE);
+        }
+        blackoutOverlay.setVisibility(View.VISIBLE);
+        enableFullscreen();
+    }
+
+    public void exitBlackoutMode() {
+        if (!blackoutActive) {
+            return;
+        }
+        blackoutActive = false;
+        blackoutHandler.removeCallbacks(hideBlackoutHintRunnable);
+        if (blackoutHint != null) {
+            blackoutHint.setVisibility(View.GONE);
+        }
+        if (blackoutOverlay != null) {
+            blackoutOverlay.setVisibility(View.GONE);
+        }
+        Window window = getWindow();
+        WindowManager.LayoutParams lp = window.getAttributes();
+        lp.screenBrightness = savedScreenBrightness;
+        window.setAttributes(lp);
     }
 
     private void initializeBluetooth() {
@@ -178,7 +255,14 @@ public class ControllerActivity extends AppCompatActivity {
     }
 
     @Override
+    protected void onPause() {
+        exitBlackoutMode();
+        super.onPause();
+    }
+
+    @Override
     public void onDestroy() {
+        exitBlackoutMode();
         super.onDestroy();
 
         if (isBound) {
@@ -366,6 +450,12 @@ public class ControllerActivity extends AppCompatActivity {
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
+        if (blackoutActive
+                && (keyCode == KeyEvent.KEYCODE_VOLUME_UP
+                        || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN)) {
+            exitBlackoutMode();
+            return true;
+        }
         if (EventUtils.isGamePadSource(event.getSource())) {
             if (controllerFragment != null && controllerFragment.handleKey(keyCode, event)) {
                 return true;
